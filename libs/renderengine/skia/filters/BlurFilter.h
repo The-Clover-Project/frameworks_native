@@ -80,6 +80,9 @@ public:
 protected:
     float inputScale() const;
     float inverseInputScale() const;
+    // Below this radius drawBlurRegion fades the blur in over the destination, which still holds
+    // the unblurred content. For filters that don't crossfade with a copy of the input.
+    virtual float fadeInRadius() const { return 0.0f; }
 
 private:
     // To avoid downscaling artifacts, we interpolate the blurred fbo with the full composited
@@ -90,6 +93,8 @@ private:
 
     // Optional blend used for crossfade only if mMaxCrossFadeRadius > 0
     const sk_sp<SkRuntimeEffect> mMixEffect;
+    // Adds noise to the blur as it is drawn, so its rounding to the screen buffer can't band.
+    const sk_sp<SkRuntimeEffect> mDitherEffect;
 };
 
 } // namespace skia

@@ -46,6 +46,7 @@
 #include "compat/SkiaGpuContext.h"
 #include "debug/SkiaCapture.h"
 #include "filters/BlurFilter.h"
+#include "filters/BlurGrainShaderFactory.h"
 #include "filters/EdgeExtensionShaderFactory.h"
 #include "filters/GainmapFactory.h"
 #include "filters/LutShader.h"
@@ -186,12 +187,6 @@ private:
 
     std::shared_ptr<AutoBackendTexture::LocalRef> getOrCreateBackendTexture(
             const sp<GraphicBuffer>& buffer, bool isOutputBuffer) REQUIRES(mRenderingMutex);
-    std::shared_ptr<AutoBackendTexture::LocalRef> takeTransientBackendTexture(
-            const sp<GraphicBuffer>& buffer, bool isOutputBuffer) REQUIRES(mRenderingMutex);
-    void storeTransientBackendTexture(
-            const sp<GraphicBuffer>& buffer, bool isOutputBuffer,
-            const std::shared_ptr<AutoBackendTexture::LocalRef>& texture)
-            REQUIRES(mRenderingMutex);
     void initCanvas(SkCanvas* canvas, const DisplaySettings& display);
     void drawShadow(SkCanvas* canvas, const SkRRect& casterRRect,
                     const ShadowSettings& shadowSettings);
@@ -242,21 +237,11 @@ private:
             GUARDED_BY(mRenderingMutex);
     std::unordered_map<GraphicBufferId, std::shared_ptr<AutoBackendTexture::LocalRef>> mTextureCache
             GUARDED_BY(mRenderingMutex);
-    std::unordered_map<GraphicBufferId, bool> mTextureCacheOutputBuffers
-            GUARDED_BY(mRenderingMutex);
     AutoBackendTexture::CleanupManager mTextureCleanupMgr GUARDED_BY(mRenderingMutex);
-
-    struct TransientBackendTextureEntry {
-        GraphicBufferId id;
-        sp<GraphicBuffer> buffer;
-        bool isOutputBuffer;
-        std::shared_ptr<AutoBackendTexture::LocalRef> texture;
-    };
-    static constexpr size_t kTransientBackendTextureCacheMaxEntries = 32;
-    std::deque<TransientBackendTextureEntry> mTransientTextureCache GUARDED_BY(mRenderingMutex);
 
     // Alphabetical by type name
     // TODO(b/380159947): move these into RuntimeEffectManager
+    BlurGrainShaderFactory mBlurGrainShaderFactory = BlurGrainShaderFactory(mRuntimeEffectManager);
     EdgeExtensionShaderFactory mEdgeExtensionShaderFactory =
             EdgeExtensionShaderFactory(mRuntimeEffectManager);
     GainmapFactory mGainmapFactory = GainmapFactory(mRuntimeEffectManager);
@@ -273,8 +258,14 @@ private:
         uint32_t blurRadius;
         SkIRect blurRect;
     };
+    struct BlurCacheCandidate {
+        uint64_t inputHash;
+        uint32_t blurRadius;
+        SkIRect blurRect;
+    };
     static constexpr size_t kBlurCacheMaxEntries = 4;
     std::deque<BlurCacheEntry> mBlurCache;
+    std::deque<BlurCacheCandidate> mBlurCacheCandidates;
 
     // Object to capture commands send to Skia.
     std::unique_ptr<SkiaCapture> mCapture;

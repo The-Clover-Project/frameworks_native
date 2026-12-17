@@ -22,6 +22,7 @@
 #include <SkBlendMode.h>
 #include <SkCanvas.h>
 #include <SkData.h>
+#include <SkM44.h>
 #include <SkPaint.h>
 #include <SkRRect.h>
 #include <SkRuntimeEffect.h>
@@ -38,6 +39,7 @@
 #include <utils/Trace.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <string>
@@ -51,6 +53,23 @@ namespace skia {
 namespace {
 
 constexpr const char* kGlassInputScaleProperty = "persist.sys.sf.gb_scale";
+constexpr const char* kGlassSaturationProperty = "debug.renderengine.blur_saturation";
+constexpr float kDefaultSaturation = 1.2f;
+constexpr float kMaxSaturation = 2.0f;
+constexpr auto kSaturationReadInterval = std::chrono::seconds(1);
+// The saturation boost ramps in over this radius so it doesn't pop in when a blur starts.
+constexpr float kSaturationRampRadius = 32.0f;
+// Upsample the blur back to the level where it is at least this many texels wide, so the final
+// bilinear stretch to the screen can't show texel-sized blocks.
+constexpr float kUpsampleTargetSigma = 4.0f;
+// Variance per axis, in destination texels, that one 2x upsample pass adds: the bilinear 2x
+// stretch (2/3) plus the half-res filter's diagonal taps (1/8).
+constexpr float kUpsamplePassVariance = 0.79f;
+
+constexpr float kLevelSigma = 1.5f;
+constexpr float kMinPassSigma = 0.2f;
+constexpr int kGaussianPairs = 6;
+constexpr float kLevelBaseSigma[] = {0.4146f, 1.1924f, 2.5341f, 5.1402f, 10.3161f};
 
 float readGlassInputScale() {
     const std::string value = base::GetProperty(kGlassInputScaleProperty, "");
@@ -61,10 +80,56 @@ float readGlassInputScale() {
             return std::clamp(scale, 0.05f, 0.25f);
         }
     }
-    return 0.1667f;
+    return 0.25f;
+}
+
+float readSaturation() {
+    const std::string value = base::GetProperty(kGlassSaturationProperty, "");
+    if (!value.empty()) {
+        char* end = nullptr;
+        const float saturation = std::strtof(value.c_str(), &end);
+        if (end != value.c_str() && std::isfinite(saturation)) {
+            return std::clamp(saturation, 0.0f, kMaxSaturation);
+        }
+    }
+    return kDefaultSaturation;
 }
 
 }
+
+const SkString kEffectSource_GlassBlurFilter_GaussianEffect(
+        "uniform shader child;\n"
+        "uniform float2 in_dir;\n"
+        "uniform float4 in_offsetsA;\n"
+        "uniform float2 in_offsetsB;\n"
+        "uniform float4 in_weightsA;\n"
+        "uniform float2 in_weightsB;\n"
+        "uniform float in_center;\n"
+        "uniform float in_saturation;\n"
+        "half4 main(float2 xy) {\n"
+        "    half3 c = child." "ev" "al(xy).rgb * half(in_center);\n"
+        "    float2 d = in_dir * in_offsetsA.x;\n"
+        "    c += (child." "ev" "al(xy + d).rgb + child." "ev" "al(xy - d).rgb) * half(in_weightsA.x);\n"
+        "    d = in_dir * in_offsetsA.y;\n"
+        "    c += (child." "ev" "al(xy + d).rgb + child." "ev" "al(xy - d).rgb) * half(in_weightsA.y);\n"
+        "    d = in_dir * in_offsetsA.z;\n"
+        "    c += (child." "ev" "al(xy + d).rgb + child." "ev" "al(xy - d).rgb) * half(in_weightsA.z);\n"
+        "    d = in_dir * in_offsetsA.w;\n"
+        "    c += (child." "ev" "al(xy + d).rgb + child." "ev" "al(xy - d).rgb) * half(in_weightsA.w);\n"
+        "    if (in_weightsB.x > 0.0) {\n"
+        "        d = in_dir * in_offsetsB.x;\n"
+        "        c += (child." "ev" "al(xy + d).rgb + child." "ev" "al(xy - d).rgb) * half(in_weightsB.x);\n"
+        "        if (in_weightsB.y > 0.0) {\n"
+        "            d = in_dir * in_offsetsB.y;\n"
+        "            c += (child." "ev" "al(xy + d).rgb + child." "ev" "al(xy - d).rgb) * half(in_weightsB.y);\n"
+        "        }\n"
+        "    }\n"
+        "    if (in_saturation != 1.0) {\n"
+        "        half l = dot(c, half3(0.2126, 0.7152, 0.0722));\n"
+        "        c = mix(half3(l), c, half(in_saturation));\n"
+        "    }\n"
+        "    return half4(c, half(1.0));\n"
+        "}");
 
 const SkString kEffectSource_GlassBlurFilter_UpSampleEffect(
         "uniform shader child;\n"
@@ -175,12 +240,12 @@ const SkString kEffectSource_KawaseBlurDualFilterV2_UpSampleBlurEffect(R"(
 
 GlassBlurFilter::GlassBlurFilter(RuntimeEffectManager& effectManager)
       : BlurFilter(effectManager, 0.0f, BlurFilter::kInputScale) {
+    mQuarterResDownSampleBlurEffect =
+            effectManager.mKnownEffects[kKawaseBlurDualFilterV2_QuarterResDownSampleBlurEffect];
     mHalfResDownSampleBlurEffect =
             effectManager.mKnownEffects[kKawaseBlurDualFilterV2_HalfResDownSampleBlurEffect];
-    mUpSampleBlurEffect = effectManager.mKnownEffects[kGlassBlurFilter_UpSampleEffect];
-    mRotatedUpSampleBlurEffect = effectManager.mKnownEffects[kGlassBlurFilter_FinalUpSampleEffect];
+    mGaussianEffect = effectManager.mKnownEffects[kGlassBlurFilter_GaussianEffect];
     mInputScale = readGlassInputScale();
-    mRadiusToScaledRadius = mInputScale * kRadiusToSigma;
 }
 
 uint32_t GlassBlurFilter::effectiveRadius(uint32_t radius) const {
@@ -189,7 +254,7 @@ uint32_t GlassBlurFilter::effectiveRadius(uint32_t radius) const {
 
 sk_sp<SkSurface> GlassBlurFilter::obtainSurface(SkiaGpuContext* context, const SkImageInfo& info,
                                                 int index) const {
-    if (index < 0 || index >= kMaxSurfaces || !context) {
+    if (index < 0 || index >= kPoolCount || !context) {
         return nullptr;
     }
 
@@ -249,7 +314,6 @@ static const SkMatrix kUpscaleMatrix = SkMatrix::Scale(2.0f, 2.0f);
 void GlassBlurFilter::blurInto(const sk_sp<SkSurface>& drawSurface,
                                 sk_sp<SkShader> input,
                                 const sk_sp<const SkData>& uniforms,
-                                const float alpha,
                                 const sk_sp<SkRuntimeEffect>& blurEffect) const {
     sk_sp<SkShader> children[1] = {std::move(input)};
     sk_sp<SkShader> shader = blurEffect->makeShader(uniforms, children, 1);
@@ -258,15 +322,59 @@ void GlassBlurFilter::blurInto(const sk_sp<SkSurface>& drawSurface,
     }
     SkPaint paint;
     paint.setShader(std::move(shader));
+    paint.setBlendMode(SkBlendMode::kSrc);
     SkCanvas* canvas = drawSurface->getCanvas();
-    if (alpha != 1.0f) {
-        paint.setAlphaf(alpha);
-        paint.setBlendMode(SkBlendMode::kSrcOver);
-    } else {
-        paint.setBlendMode(SkBlendMode::kSrc);
-        canvas->discard();
-    }
+    canvas->discard();
     canvas->drawPaint(paint);
+}
+
+float GlassBlurFilter::saturation() const {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= mNextSaturationRead) {
+        mSaturation = readSaturation();
+        mNextSaturationRead = now + kSaturationReadInterval;
+    }
+    return mSaturation;
+}
+
+sk_sp<const SkData> GlassBlurFilter::gaussianUniforms(float sigma, float dirX, float dirY,
+                                                      float saturation) const {
+    for (const auto& entry : mGaussianCache) {
+        if (entry.uniforms && entry.sigma == sigma && entry.dirX == dirX && entry.dirY == dirY &&
+            entry.saturation == saturation) {
+            return entry.uniforms;
+        }
+    }
+    const int reach =
+            std::clamp(static_cast<int>(std::ceil(3.0f * sigma)), 1, 2 * kGaussianPairs);
+    float taps[2 * kGaussianPairs + 1] = {};
+    float total = 0.0f;
+    for (int i = 0; i <= reach; i++) {
+        taps[i] = std::exp(-0.5f * static_cast<float>(i * i) / (sigma * sigma));
+        total += i == 0 ? taps[i] : 2.0f * taps[i];
+    }
+    float offsets[kGaussianPairs] = {};
+    float weights[kGaussianPairs] = {};
+    for (int k = 0; k < kGaussianPairs; k++) {
+        const int first = 2 * k + 1;
+        const float sum = taps[first] + taps[first + 1];
+        if (sum > 0.0f) {
+            offsets[k] = (first * taps[first] + (first + 1) * taps[first + 1]) / sum;
+            weights[k] = sum / total;
+        }
+    }
+    SkRuntimeShaderBuilder builder(mGaussianEffect);
+    builder.uniform("in_dir") = SkV2{dirX, dirY};
+    builder.uniform("in_offsetsA") = SkV4{offsets[0], offsets[1], offsets[2], offsets[3]};
+    builder.uniform("in_offsetsB") = SkV2{offsets[4], offsets[5]};
+    builder.uniform("in_weightsA") = SkV4{weights[0], weights[1], weights[2], weights[3]};
+    builder.uniform("in_weightsB") = SkV2{weights[4], weights[5]};
+    builder.uniform("in_center") = taps[0] / total;
+    builder.uniform("in_saturation") = saturation;
+    sk_sp<const SkData> uniforms = builder.uniforms();
+    const size_t slot = dirX != 0.0f ? 0 : 1;
+    mGaussianCache[slot] = {sigma, dirX, dirY, saturation, uniforms};
+    return uniforms;
 }
 
 sk_sp<SkImage> GlassBlurFilter::generateTemporaryImage(SkiaGpuContext* context,
@@ -289,7 +397,6 @@ sk_sp<SkImage> GlassBlurFilter::generate(SkiaGpuContext* context, const uint32_t
     }
     ++mFrameCounter;
     const float scale = mInputScale;
-    const float scaledRadius = effRadius * mRadiusToScaledRadius;
 
     SkIRect targetBlurRect;
     blurRect.roundOut(&targetBlurRect);
@@ -299,45 +406,75 @@ sk_sp<SkImage> GlassBlurFilter::generate(SkiaGpuContext* context, const uint32_t
     const int w0 = std::max(32, (rawW0 + 31) & ~31);
     const int h0 = std::max(32, (rawH0 + 31) & ~31);
 
-    int maxPasses = kMaxSurfaces - 1;
-    while (maxPasses > 1 && ((w0 >> maxPasses) < 16 || (h0 >> maxPasses) < 16)) {
-        --maxPasses;
+    int maxLevel = kMaxSurfaces - 1;
+    while (maxLevel > 0 && ((w0 >> maxLevel) < 16 || (h0 >> maxLevel) < 16)) {
+        --maxLevel;
     }
 
-    const float filterDepth = std::min(static_cast<float>(maxPasses), std::max(1.0f, scaledRadius / 3.0f));
-    const int filterPasses = std::min(maxPasses, static_cast<int>(ceilf(filterDepth)));
-    const float step = std::max(1.5f, 1.0f + scaledRadius * 0.35f);
+    const float sigma = effRadius * kRadiusToSigma;
+    const float sigmaX = sigma * w0 / blurRect.width();
+    const float sigmaY = sigma * h0 / blurRect.height();
+    const float sigmaMin = std::min(sigmaX, sigmaY);
+    const int level = sigmaMin < 2.0f * kLevelSigma
+            ? 0
+            : std::min(maxLevel, static_cast<int>(std::floor(std::log2(sigmaMin / kLevelSigma))));
+    const float base = kLevelBaseSigma[level];
+    const float levelScale = 1.0f / static_cast<float>(1 << level);
+    // Stop the upsample passes at the level where the blur is kUpsampleTargetSigma texels wide;
+    // from there the final stretch to the screen is already smooth.
+    const int upsampleLevel = sigmaMin < 2.0f * kUpsampleTargetSigma
+            ? 0
+            : std::min(level,
+                       static_cast<int>(std::floor(std::log2(sigmaMin / kUpsampleTargetSigma))));
+    // The upsample passes blur a little too: take that out of the Gaussian (level-0 texels).
+    float upsampleVariance = 0.0f;
+    for (int i = upsampleLevel; i < level; i++) {
+        upsampleVariance += kUpsamplePassVariance * static_cast<float>(1 << (2 * i));
+    }
+    const float passSigmas[2] = {
+            std::sqrt(std::max(0.0f, sigmaX * sigmaX - base * base - upsampleVariance)) *
+                    levelScale,
+            std::sqrt(std::max(0.0f, sigmaY * sigmaY - base * base - upsampleVariance)) *
+                    levelScale,
+    };
 
-    auto makeSurface = [&](int index) -> sk_sp<SkSurface> {
-        const int newW = w0 >> index;
-        const int newH = h0 >> index;
-        SkImageInfo info = input->imageInfo().makeWH(newW, newH).makeAlphaType(kOpaque_SkAlphaType);
-        if (info.colorType() == kRGBA_F16_SkColorType) {
-            info = info.makeColorType(kRGBA_8888_SkColorType);
+    auto makeSurface = [&](int poolIndex, int surfaceLevel) -> sk_sp<SkSurface> {
+        const int newW = w0 >> surfaceLevel;
+        const int newH = h0 >> surfaceLevel;
+        // 10 bits per channel in the bytes of 8888. With 8-bit targets every pass rounds the blur
+        // to whole steps, and the final stretch turns those into visible bands.
+        const SkImageInfo info = input->imageInfo()
+                                         .makeWH(newW, newH)
+                                         .makeAlphaType(kOpaque_SkAlphaType)
+                                         .makeColorType(mIntermediateColorType);
+        sk_sp<SkSurface> surface = obtainSurface(context, info, poolIndex);
+        if (!surface && mIntermediateColorType != kRGBA_8888_SkColorType) {
+            surface = obtainSurface(context, info.makeColorType(kRGBA_8888_SkColorType),
+                                    poolIndex);
+            if (surface) {
+                ALOGW("GlassBlurFilter: no 1010102 render targets, using 8888");
+                mIntermediateColorType = kRGBA_8888_SkColorType;
+            }
         }
-        return obtainSurface(context, info, index);
+        return surface;
     };
 
     std::array<sk_sp<SkSurface>, kMaxSurfaces> surfaces = {};
-    for (int i = 0; i <= filterPasses; i++) {
-        surfaces[i] = makeSurface(i);
+    for (int i = 0; i <= level; i++) {
+        surfaces[i] = makeSurface(i, i);
         if (!surfaces[i]) {
             return input;
         }
     }
 
-    {
-        SkPaint paint;
-        paint.setBlendMode(SkBlendMode::kSrc);
-        SkCanvas* canvas = surfaces[0]->getCanvas();
-        canvas->discard();
-        canvas->drawImageRect(input, blurRect,
-                              SkRect::MakeIWH(w0, h0),
-                              kLinearSampling, &paint,
-                              SkCanvas::SrcRectConstraint::kFast_SrcRectConstraint);
-    }
+    SkMatrix inputMatrix = SkMatrix::Translate(-blurRect.fLeft, -blurRect.fTop);
+    inputMatrix.postScale(w0 / blurRect.width(), h0 / blurRect.height());
+    blurInto(surfaces[0],
+             input->makeShader(SkTileMode::kClamp, SkTileMode::kClamp, kLinearSampling,
+                               inputMatrix),
+             nullptr, mQuarterResDownSampleBlurEffect);
 
-    for (int i = 0; i < filterPasses; i++) {
+    for (int i = 0; i < level; i++) {
         sk_sp<SkImage> tempImg = surfaces[i]->makeTemporaryImage();
         if (!tempImg) {
             return input;
@@ -345,27 +482,54 @@ sk_sp<SkImage> GlassBlurFilter::generate(SkiaGpuContext* context, const uint32_t
         blurInto(surfaces[i + 1],
                  tempImg->makeShader(SkTileMode::kClamp, SkTileMode::kClamp,
                                      kLinearSampling, kDownscaleMatrix),
-                 nullptr, 1.0f, mHalfResDownSampleBlurEffect);
+                 nullptr, mHalfResDownSampleBlurEffect);
     }
 
-    if (!mLastUniformsAxis || fabsf(step - mLastStep) > 0.001f) {
-        mLastStep = step;
-        const float axisOffsets[4] = {step, 0.0f, 0.0f, step};
-        const float d = step * 0.70710678f;
-        const float diagOffsets[4] = {d, d, d, -d};
-        mLastUniformsAxis = SkData::MakeWithCopy(axisOffsets, sizeof(axisOffsets));
-        mLastUniformsDiag = SkData::MakeWithCopy(diagOffsets, sizeof(diagOffsets));
+    // Saturation is linear, so it rides on the last Gaussian pass at the smallest size.
+    const int lastAxis = passSigmas[1] >= kMinPassSigma ? 1
+            : (passSigmas[0] >= kMinPassSigma ? 0 : -1);
+    const float boost = 1.0f +
+            (saturation() - 1.0f) *
+                    std::min(1.0f, static_cast<float>(effRadius) / kSaturationRampRadius);
+
+    sk_sp<SkSurface> current = surfaces[level];
+    sk_sp<SkSurface> other;
+    for (int axis = 0; axis < 2; axis++) {
+        if (passSigmas[axis] < kMinPassSigma) {
+            continue;
+        }
+        if (!other) {
+            other = makeSurface(kMaxSurfaces, level);
+            if (!other) {
+                return input;
+            }
+        }
+        sk_sp<SkImage> tempImg = current->makeTemporaryImage();
+        if (!tempImg) {
+            return input;
+        }
+        blurInto(other,
+                 tempImg->makeShader(SkTileMode::kClamp, SkTileMode::kClamp, kLinearSampling),
+                 gaussianUniforms(passSigmas[axis], axis == 0 ? 1.0f : 0.0f,
+                                  axis == 0 ? 0.0f : 1.0f, axis == lastAxis ? boost : 1.0f),
+                 mGaussianEffect);
+        std::swap(current, other);
     }
 
-    for (int i = filterPasses - 1; i >= 0; i--) {
-        sk_sp<SkImage> tempImg = surfaces[i + 1]->makeTemporaryImage();
-        if (!tempImg) return input;
-        const float alpha = std::min(1.0f, filterDepth - i);
-        const auto& u = (i % 2 == 0) ? mLastUniformsAxis : mLastUniformsDiag;
-        blurInto(surfaces[i], tempImg->makeShader(SkTileMode::kClamp, SkTileMode::kClamp, kLinearSampling, kUpscaleMatrix), u, alpha, mUpSampleBlurEffect);
+    // Upsample back to upsampleLevel through the level surfaces, which are free again by now.
+    for (int i = level - 1; i >= upsampleLevel; i--) {
+        sk_sp<SkImage> tempImg = current->makeTemporaryImage();
+        if (!tempImg) {
+            return input;
+        }
+        blurInto(surfaces[i],
+                 tempImg->makeShader(SkTileMode::kClamp, SkTileMode::kClamp, kLinearSampling,
+                                     kUpscaleMatrix),
+                 nullptr, mHalfResDownSampleBlurEffect);
+        current = surfaces[i];
     }
 
-    sk_sp<SkImage> result = surfaces[0]->makeTemporaryImage();
+    sk_sp<SkImage> result = current->makeTemporaryImage();
     return result ? result : input;
 }
 

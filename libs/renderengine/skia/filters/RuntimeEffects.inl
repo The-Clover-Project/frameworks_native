@@ -29,6 +29,9 @@ X(BoxShadowEffect,                                          18)
 Y(BT2020_HLG__UNKNOWN__false__UNKNOWN__Shader,              19)
 X(GlassBlurFilter_FinalUpSampleEffect,                      20)
 X(GlassBlurFilter_UpSampleEffect,                           21)
+X(GlassBlurFilter_GaussianEffect,                           22)
+X(BlurGrainEffect,                                          23)
+X(BlurFilter_DitherEffect,                                  24)
 
  // IMPORTANT: Do not change the order of existing effects in this list.
  //

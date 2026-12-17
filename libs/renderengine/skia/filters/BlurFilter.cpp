@@ -43,6 +43,27 @@ const SkString kEffectSource_BlurFilter_MixEffect(
         "    return half4(mix(originalInput." "ev" "al(xy), blurredInput." "ev" "al(xy), mixFactor)).rgb1;\n"
         "}");
 
+// Triangular noise of +-strength. The layer drawn over a blur (the shade's tint) is rounded to
+// 8 bits on its own before the GPU blends it, so noise on that layer is lost; the blend then rounds
+// the tinted blur into whole steps. Noise on the blur itself survives into that last rounding.
+const SkString kEffectSource_BlurFilter_DitherEffect(
+        "uniform shader blurredInput;\n"
+        "uniform float strength;\n"
+        "float hash(float2 p) {\n"
+        "    float3 p3 = fract(float3(p.xyx) * 0.1031);\n"
+        "    p3 += dot(p3, p3.yzx + 33.33);\n"
+        "    return fract((p3.x + p3.y) * p3.z);\n"
+        "}\n"
+        "half4 main(float2 xy) {\n"
+        "    half4 color = blurredInput." "ev" "al(xy);\n"
+        "    float2 cell = floor(xy) + float2(131.0, 37.0);\n"
+        "    float noise = hash(cell) + hash(cell + float2(57.0, 113.0)) - 1.0;\n"
+        "    return half4(color.rgb + half(noise * strength), color.a);\n"
+        "}");
+
+// Two 8-bit steps: enough to dither the final rounding under a 50% tint.
+static constexpr float kBlurDitherStrength = 2.0f / 255.0f;
+
 static SkMatrix getShaderTransform(const SkCanvas* canvas, const SkRect& blurRect,
                                    const float scaleX, const float scaleY,
                                    const float zoomScale) {
@@ -73,7 +94,8 @@ BlurFilter::BlurFilter(RuntimeEffectManager& effectManager, const float maxCross
       : mMaxCrossFadeRadius(maxCrossFadeRadius),
         mInputScale(inputScale),
         mInverseInputScale(1.0f / inputScale),
-        mMixEffect(effectManager.mKnownEffects[kBlurFilter_MixEffect]) {}
+        mMixEffect(effectManager.mKnownEffects[kBlurFilter_MixEffect]),
+        mDitherEffect(effectManager.mKnownEffects[kBlurFilter_DitherEffect]) {}
 
 float BlurFilter::getMaxCrossFadeRadius() const {
     return mMaxCrossFadeRadius;
@@ -98,8 +120,15 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
                                 sk_sp<SkImage> input) {
     SFTRACE_CALL();
 
+    // Small radii fade in instead of jumping straight from sharp to the downscaled blur.
+    const float fadeIn = fadeInRadius();
+    const float alpha = blurRadius < fadeIn ? blurAlpha * (blurRadius / fadeIn) : blurAlpha;
+    if (alpha <= 0.0f || !blurredImage || blurRect.isEmpty()) {
+        return;
+    }
+
     SkPaint paint;
-    paint.setAlphaf(blurAlpha);
+    paint.setAlphaf(alpha);
 
     auto blurMatrix =
             getShaderTransform(canvas, blurRect, blurRect.width() / blurredImage->width(),
@@ -138,8 +167,13 @@ void BlurFilter::drawBlurRegion(SkCanvas* canvas, const SkRRect& effectRegion,
         paint.setShader(blurShader);
     }
 
+    SkRuntimeShaderBuilder ditherBuilder(mDitherEffect);
+    ditherBuilder.child("blurredInput") = paint.refShader();
+    ditherBuilder.uniform("strength") = kBlurDitherStrength;
+    paint.setShader(ditherBuilder.makeShader());
+
     if (effectRegion.isRect()) {
-        if (blurAlpha == 1.0f) {
+        if (alpha == 1.0f) {
             paint.setBlendMode(SkBlendMode::kSrc);
         }
         canvas->drawRect(effectRegion.rect(), paint);
